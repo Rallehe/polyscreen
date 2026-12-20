@@ -22,6 +22,13 @@ public class SnapOverlayForm : Form
         }
     }
 
+    /// <summary>Spans monitors of possibly different DPIs; never let WinForms rescale it.</summary>
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == Native.WM_DPICHANGED) return;
+        base.WndProc(ref m);
+    }
+
     public SnapOverlayForm()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |

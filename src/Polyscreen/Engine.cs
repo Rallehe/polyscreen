@@ -56,14 +56,7 @@ public class Engine : IDisposable
     public void ReloadConfig()
     {
         Config = Config.Load();
-        // Re-resolve zones by name in the new active layout; keep old rect if the name is gone.
-        foreach (var a in _assignments.Values)
-        {
-            var zone = Config.FindZone(a.Zone.Name);
-            if (zone != null) a.Zone = zone;
-        }
-        EnforceAll();
-        AssignmentsChanged?.Invoke();
+        ReResolveZones();
     }
 
     public void SetLayout(string name)
@@ -71,13 +64,38 @@ public class Engine : IDisposable
         if (!Config.Layouts.ContainsKey(name)) return;
         Config.ActiveLayout = name;
         Config.Save();
+        ReResolveZones();
+    }
+
+    /// <summary>
+    /// Re-resolve zones by name in the active layout (keeping the old rect if the name is
+    /// gone), then release any window whose zone is off every monitor rather than clamping
+    /// it somewhere it can't be seen.
+    /// </summary>
+    private void ReResolveZones()
+    {
         foreach (var a in _assignments.Values)
         {
             var zone = Config.FindZone(a.Zone.Name);
             if (zone != null) a.Zone = zone;
         }
+        ReleaseOffscreen();
         EnforceAll();
         AssignmentsChanged?.Invoke();
+    }
+
+    /// <summary>Release windows clamped to zones no connected monitor shows (e.g. after unplugging one).</summary>
+    public int ReleaseOffscreen()
+    {
+        int n = 0;
+        foreach (var a in _assignments.Values.ToList())
+        {
+            if (a.Zone.IsOnAnyMonitor()) continue;
+            Log.Write($"zone {a.Zone} is off-screen; releasing {a.Hwnd}");
+            Release(a.Hwnd);
+            n++;
+        }
+        return n;
     }
 
     /// <summary>Deletes a layout (case-insensitive). Returns an error message, or null on success.</summary>
@@ -105,6 +123,11 @@ public class Engine : IDisposable
         if (!Config.ForcedZonesEnabled) return false;
         if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return false;
         if (IsShellWindow(hwnd)) return false;
+        if (!zone.IsOnAnyMonitor())
+        {
+            Log.Write($"refused assign to off-screen zone {zone}");
+            return false;
+        }
 
         if (_assignments.TryGetValue(hwnd, out var existing))
         {
@@ -271,7 +294,7 @@ public class Engine : IDisposable
         foreach (var rule in Config.AutoRules)
         {
             var zone = Config.FindZone(rule.Zone);
-            if (zone == null) continue;
+            if (zone == null || !zone.IsOnAnyMonitor()) continue;
             if (rule.TitleContains != null &&
                 !title.Contains(rule.TitleContains, StringComparison.OrdinalIgnoreCase)) continue;
 

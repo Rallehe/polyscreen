@@ -4,8 +4,9 @@ namespace Polyscreen;
 /// Fullscreen visual layout editor (FancyZones-style). Click a zone to split it
 /// vertically, Shift+click to split horizontally, drag shared borders to resize
 /// (snaps to halves/thirds/quarters), right-click a zone to remove it, Enter to
-/// save, Esc to cancel. Zones form a binary split tree, so every edit keeps the
-/// screen fully tiled with no gaps or overlaps.
+/// save, Esc to cancel. Every monitor gets its own canvas and its own binary
+/// split tree, so every edit keeps each monitor fully tiled with no gaps or overlaps.
+/// The form spans the whole virtual desktop; all rectangles below are form-relative.
 /// </summary>
 public class LayoutEditorForm : Form
 {
@@ -18,37 +19,48 @@ public class LayoutEditorForm : Form
         public bool IsLeaf => A == null;
     }
 
+    /// <summary>One physical monitor: its bounds, work area and split tree.</summary>
+    private class Monitor
+    {
+        public Rectangle Full; // form-relative monitor bounds
+        public Rectangle Work; // form-relative work area (taskbar excluded)
+        public Node Root = new();
+    }
+
     private const int MinZonePx = 150;
     private const int GrabPx = 8;
     private static readonly double[] SnapFractions = { 0.25, 1 / 3.0, 0.5, 2 / 3.0, 0.75 };
     private const int SnapPx = 14;
 
-    private readonly Rectangle _screen;
-    private readonly Rectangle _workArea;
+    private readonly Rectangle _virtual;
+    private readonly List<Monitor> _monitors;
     private readonly string _layoutName;
     private readonly Action<string, List<Zone>, bool> _onSave;
     private bool _overTaskbar;
-    private Node _root;
+    private readonly int _droppedZones; // zones of the imported layout that fit no current monitor
 
     private Node? _drag;
     private Rectangle _dragRect;
 
-    public LayoutEditorForm(Rectangle screen, string layoutName, IReadOnlyList<Zone> zones,
+    public LayoutEditorForm(string layoutName, IReadOnlyList<Zone> zones,
         bool overTaskbar, Action<string, List<Zone>, bool> onSave)
     {
-        _screen = screen;
-        _workArea = Screen.FromRectangle(screen).WorkingArea;
+        _virtual = SystemInformation.VirtualScreen;
+        _monitors = Screen.AllScreens
+            .OrderBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y)
+            .Select(s => new Monitor { Full = ToForm(s.Bounds), Work = ToForm(s.WorkingArea) })
+            .ToList();
         _layoutName = layoutName;
         _overTaskbar = overTaskbar;
         _onSave = onSave;
-        _root = TryImport(zones) ?? new Node();
+        _droppedZones = Import(zones);
 
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                  ControlStyles.OptimizedDoubleBuffer, true);
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
-        Bounds = screen;
-        BackColor = Color.FromArgb(18, 18, 22);
+        Bounds = _virtual;
+        BackColor = Color.FromArgb(8, 8, 10); // dead space between monitors of different sizes
         Opacity = 0.97;
         TopMost = true;
         ShowInTaskbar = false;
@@ -56,13 +68,21 @@ public class LayoutEditorForm : Form
         Cursor = Cursors.Cross;
     }
 
-    private Rectangle FullRect => new(0, 0, _screen.Width, _screen.Height);
+    private Rectangle ToForm(Rectangle screenRect) =>
+        new(screenRect.X - _virtual.X, screenRect.Y - _virtual.Y, screenRect.Width, screenRect.Height);
 
-    private Rectangle WorkRect => new(_workArea.X - _screen.X, _workArea.Y - _screen.Y,
-        _workArea.Width, _workArea.Height);
+    /// <summary>
+    /// The form spans monitors that may have different DPIs; ignore DPI-change
+    /// notifications so WinForms never rescales it away from the virtual-desktop bounds.
+    /// </summary>
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == Native.WM_DPICHANGED) return;
+        base.WndProc(ref m);
+    }
 
-    /// <summary>The space zones are designed against — full screen or the taskbar-free work area.</summary>
-    private Rectangle RootRect => _overTaskbar ? FullRect : WorkRect;
+    /// <summary>The space zones are designed against — full monitor or its taskbar-free work area.</summary>
+    private Rectangle RootRect(Monitor m) => _overTaskbar ? m.Full : m.Work;
 
     // ---- tree layout ----
 
@@ -93,17 +113,23 @@ public class LayoutEditorForm : Form
                 new Rectangle(r.X, r.Y + hA, r.Width, r.Height - hA));
     }
 
+    /// <summary>All zones, numbered monitor by monitor (left to right), then left-to-right within each.</summary>
     private List<(Node n, Rectangle r)> Leaves()
     {
-        var list = new List<(Node, Rectangle)>();
-        Walk(_root, RootRect, list, null);
-        return list.OrderBy(t => t.Item2.X).ThenBy(t => t.Item2.Y).ToList();
+        var all = new List<(Node n, Rectangle r)>();
+        foreach (var m in _monitors)
+        {
+            var list = new List<(Node n, Rectangle r)>();
+            Walk(m.Root, RootRect(m), list, null);
+            all.AddRange(list.OrderBy(t => t.r.X).ThenBy(t => t.r.Y));
+        }
+        return all;
     }
 
     private List<(Node n, Rectangle r)> Dividers()
     {
         var list = new List<(Node, Rectangle)>();
-        Walk(_root, RootRect, null, list);
+        foreach (var m in _monitors) Walk(m.Root, RootRect(m), null, list);
         return list;
     }
 
@@ -191,14 +217,18 @@ public class LayoutEditorForm : Form
 
     private void Remove(Node leaf)
     {
-        var parent = FindParent(_root, leaf);
-        if (parent == null) return; // last remaining zone
-        var sibling = parent.A == leaf ? parent.B! : parent.A!;
-        var grand = FindParent(_root, parent);
-        if (grand == null) _root = sibling;
-        else if (grand.A == parent) grand.A = sibling;
-        else grand.B = sibling;
-        Invalidate();
+        foreach (var m in _monitors)
+        {
+            var parent = FindParent(m.Root, leaf);
+            if (parent == null) continue; // not in this monitor's tree, or its last remaining zone
+            var sibling = parent.A == leaf ? parent.B! : parent.A!;
+            var grand = FindParent(m.Root, parent);
+            if (grand == null) m.Root = sibling;
+            else if (grand.A == parent) grand.A = sibling;
+            else grand.B = sibling;
+            Invalidate();
+            return;
+        }
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -268,8 +298,8 @@ public class LayoutEditorForm : Form
             zones.Add(new Zone
             {
                 Name = name,
-                X = r.X + _screen.X,
-                Y = r.Y + _screen.Y,
+                X = r.X + _virtual.X,
+                Y = r.Y + _virtual.Y,
                 Width = r.Width,
                 Height = r.Height,
             });
@@ -280,14 +310,30 @@ public class LayoutEditorForm : Form
 
     // ---- import: rebuild the split tree from an existing layout ----
 
-    private Node? TryImport(IReadOnlyList<Zone> zones)
+    /// <summary>
+    /// Rebuild each monitor's tree from the zones whose center lies on it. Returns how many
+    /// zones could not be placed: off every current monitor (e.g. a layout made for a
+    /// different display setup), or on a monitor whose zones don't tile it — those monitors
+    /// start over as a single zone.
+    /// </summary>
+    private int Import(IReadOnlyList<Zone> zones)
     {
-        if (zones.Count == 0) return null;
         var items = zones.Select(z => (
-            r: new Rectangle(z.X - _screen.X, z.Y - _screen.Y, z.Width, z.Height),
+            r: ToForm(new Rectangle(z.X, z.Y, z.Width, z.Height)),
             name: z.Name)).ToList();
-        // Older layouts may tile the full screen regardless of their flag; accept either space.
-        return Build(items, RootRect) ?? Build(items, _overTaskbar ? WorkRect : FullRect);
+        int placed = 0;
+        foreach (var m in _monitors)
+        {
+            var mine = items.Where(i => m.Full.Contains(
+                i.r.X + i.r.Width / 2, i.r.Y + i.r.Height / 2)).ToList();
+            if (mine.Count == 0) continue;
+            // Older layouts may tile the full screen regardless of their flag; accept either space.
+            var root = Build(mine, RootRect(m)) ?? Build(mine, _overTaskbar ? m.Work : m.Full);
+            if (root == null) continue;
+            m.Root = root;
+            placed += mine.Count;
+        }
+        return zones.Count - placed;
     }
 
     /// <summary>Recursive guillotine-cut recovery; null if the rects don't tile the bounds.</summary>
@@ -362,32 +408,50 @@ public class LayoutEditorForm : Form
             using var tbBrush = new SolidBrush(Color.FromArgb(66, 30, 34));
             using var tbText = new SolidBrush(Color.FromArgb(200, 160, 160));
             using var tbFont = new Font("Segoe UI", 11);
-            var full = FullRect;
-            var wa = WorkRect;
-            var strips = new List<Rectangle>();
-            if (wa.Top > full.Top) strips.Add(full with { Height = wa.Top - full.Top });
-            if (full.Bottom > wa.Bottom)
-                strips.Add(new Rectangle(full.X, wa.Bottom, full.Width, full.Bottom - wa.Bottom));
-            if (wa.Left > full.Left) strips.Add(new Rectangle(full.X, wa.Y, wa.Left - full.Left, wa.Height));
-            if (full.Right > wa.Right)
-                strips.Add(new Rectangle(wa.Right, wa.Y, full.Right - wa.Right, wa.Height));
-            foreach (var s in strips)
+            foreach (var m in _monitors)
             {
-                g.FillRectangle(tbBrush, s);
-                if (s.Width >= 260 && s.Height >= 16)
-                    g.DrawString("taskbar — zones stop here (T places them over it)", tbFont, tbText, s, center);
+                var full = m.Full;
+                var wa = m.Work;
+                var strips = new List<Rectangle>();
+                if (wa.Top > full.Top) strips.Add(full with { Height = wa.Top - full.Top });
+                if (full.Bottom > wa.Bottom)
+                    strips.Add(new Rectangle(full.X, wa.Bottom, full.Width, full.Bottom - wa.Bottom));
+                if (wa.Left > full.Left) strips.Add(new Rectangle(full.X, wa.Y, wa.Left - full.Left, wa.Height));
+                if (full.Right > wa.Right)
+                    strips.Add(new Rectangle(wa.Right, wa.Y, full.Right - wa.Right, wa.Height));
+                foreach (var s in strips)
+                {
+                    g.FillRectangle(tbBrush, s);
+                    if (s.Width >= 260 && s.Height >= 16)
+                        g.DrawString("taskbar — zones stop here (T places them over it)", tbFont, tbText, s, center);
+                }
             }
         }
 
         string help = "Click: split   Shift+Click: split horizontally   Ctrl+Click: rename   " +
                       "Right-click: remove   Drag borders: resize   " +
                       $"T: over taskbar {(_overTaskbar ? "ON" : "OFF")}   Enter: save   Esc: cancel";
+        string? warning = _droppedZones == 0 ? null :
+            $"{_droppedZones} zone(s) of this layout didn't fit your current monitors and were left out — " +
+            "saving replaces them with what you see here";
         using var barBrush = new SolidBrush(Color.FromArgb(200, 12, 12, 14));
+        using var warnBrush = new SolidBrush(Color.FromArgb(220, 120, 40, 20));
         using var helpBrush = new SolidBrush(Color.FromArgb(220, 220, 220));
         using var helpFont = new Font("Segoe UI", 12);
-        var bar = new RectangleF(0, 0, Width, 40);
-        g.FillRectangle(barBrush, bar);
-        g.DrawString(help, helpFont, helpBrush, bar, center);
+        for (int i = 0; i < _monitors.Count; i++)
+        {
+            var full = _monitors[i].Full;
+            var bar = new RectangleF(full.X, full.Y, full.Width, 40);
+            g.FillRectangle(barBrush, bar);
+            string text = _monitors.Count > 1 ? $"Monitor {i + 1}   ·   {help}" : help;
+            g.DrawString(text, helpFont, helpBrush, bar, center);
+            if (warning != null)
+            {
+                var warnBar = new RectangleF(full.X, full.Y + 40, full.Width, 32);
+                g.FillRectangle(warnBrush, warnBar);
+                g.DrawString(warning, helpFont, helpBrush, warnBar, center);
+            }
+        }
     }
 
     private sealed class NamePrompt : Form
@@ -399,8 +463,11 @@ public class LayoutEditorForm : Form
         {
             Text = title;
             FormBorderStyle = FormBorderStyle.FixedDialog;
-            StartPosition = FormStartPosition.CenterParent;
+            // Center on the monitor under the cursor, not across the desktop-wide editor.
+            StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(320, 106);
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Location = new Point(wa.X + (wa.Width - Width) / 2, wa.Y + (wa.Height - Height) / 2);
             MinimizeBox = MaximizeBox = false;
             ShowInTaskbar = false;
             TopMost = true;

@@ -11,6 +11,14 @@ public class Zone
     public int Width { get; set; }
     public int Height { get; set; }
     public bool Contains(int px, int py) => px >= X && px < X + Width && py >= Y && py < Y + Height;
+
+    /// <summary>
+    /// False when the zone's center is on no connected monitor — e.g. a layout made for a
+    /// different display setup, where a clamped window would be mostly or wholly invisible.
+    /// Same rule the layout editor uses to place zones. A method, so it is never serialized.
+    /// </summary>
+    public bool IsOnAnyMonitor() =>
+        Screen.AllScreens.Any(s => s.Bounds.Contains(X + Width / 2, Y + Height / 2));
     public override string ToString() => $"{Name} ({X},{Y} {Width}x{Height})";
 }
 
@@ -159,34 +167,36 @@ public class Config
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, JsonOptions));
     }
 
-    /// <summary>Default layouts sized to the primary display.</summary>
+    /// <summary>
+    /// Default layouts covering every connected monitor. With several monitors, zone names
+    /// get the monitor's number (left to right) so they stay unique: "left 1", "right 2"...
+    /// </summary>
     public static Config CreateDefault()
     {
-        var screen = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
-        int w = screen.Width, h = screen.Height, x0 = screen.X, y0 = screen.Y;
+        var screens = Screen.AllScreens.OrderBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y).ToList();
+        var halves = new LayoutDef();
+        var thirds = new LayoutDef();
+        for (int i = 0; i < screens.Count; i++)
+        {
+            var b = screens[i].Bounds;
+            int w = b.Width, h = b.Height, x0 = b.X, y0 = b.Y;
+            string n(string name) => screens.Count > 1 ? $"{name} {i + 1}" : name;
+
+            halves.Zones.Add(new Zone { Name = n("left"), X = x0, Y = y0, Width = w / 2, Height = h });
+            halves.Zones.Add(new Zone { Name = n("right"), X = x0 + w / 2, Y = y0, Width = w - w / 2, Height = h });
+
+            thirds.Zones.Add(new Zone { Name = n("left"), X = x0, Y = y0, Width = w / 4, Height = h });
+            thirds.Zones.Add(new Zone { Name = n("center"), X = x0 + w / 4, Y = y0, Width = (w * 3) / 4 - w / 4, Height = h });
+            thirds.Zones.Add(new Zone { Name = n("right"), X = x0 + (w * 3) / 4, Y = y0, Width = w - (w * 3) / 4, Height = h });
+        }
 
         return new Config
         {
             ActiveLayout = "halves",
             Layouts = new Dictionary<string, LayoutDef>
             {
-                ["halves"] = new()
-                {
-                    Zones =
-                    {
-                        new Zone { Name = "left", X = x0, Y = y0, Width = w / 2, Height = h },
-                        new Zone { Name = "right", X = x0 + w / 2, Y = y0, Width = w / 2, Height = h },
-                    },
-                },
-                ["thirds"] = new()
-                {
-                    Zones =
-                    {
-                        new Zone { Name = "left", X = x0, Y = y0, Width = w / 4, Height = h },
-                        new Zone { Name = "center", X = x0 + w / 4, Y = y0, Width = w / 2, Height = h },
-                        new Zone { Name = "right", X = x0 + (w * 3) / 4, Y = y0, Width = w / 4, Height = h },
-                    },
-                },
+                ["halves"] = halves,
+                ["thirds"] = thirds,
             },
         };
     }

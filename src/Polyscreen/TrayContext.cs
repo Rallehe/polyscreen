@@ -63,6 +63,7 @@ public class TrayContext : ApplicationContext
         _tray.DoubleClick += (_, _) => CycleZoneOverlay();
 
         _pipe = new PipeServer(_marshal, HandleCommand);
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         StartupManager.HealPathIfStale();
         Log.Write($"started, layout '{_engine.Config.ActiveLayout}', config {Config.ConfigPath}");
     }
@@ -169,6 +170,11 @@ public class TrayContext : ApplicationContext
             return;
         }
         var zone = zones[id - 1];
+        if (!zone.IsOnAnyMonitor())
+        {
+            Notify(OffscreenMessage(zone));
+            return;
+        }
         if (_engine.Assign(hwnd, zone))
             Notify($"{Native.GetWindowTitle(hwnd)} → {zone.Name}");
     }
@@ -202,10 +208,9 @@ public class TrayContext : ApplicationContext
         }
         CloseAllBlackouts();
         CloseZoneOverlays();
-        var screen = Screen.PrimaryScreen!.Bounds;
         LayoutDef? def = null;
         if (layoutName != null) _engine.Config.Layouts.TryGetValue(layoutName, out def);
-        _editor = new LayoutEditorForm(screen, layoutName ?? "", def?.Zones ?? new List<Zone>(),
+        _editor = new LayoutEditorForm(layoutName ?? "", def?.Zones ?? new List<Zone>(),
             def?.OverTaskbar ?? false,
             (name, zones, overTaskbar) =>
             {
@@ -218,6 +223,38 @@ public class TrayContext : ApplicationContext
             });
         _editor.FormClosed += (_, _) => _editor = null;
         _editor.Show();
+    }
+
+    private string _monitorSignature = MonitorSignature();
+
+    private static string MonitorSignature() =>
+        string.Join(";", Screen.AllScreens.Select(s => s.Bounds.ToString()).Order());
+
+    private string OffscreenMessage(Zone zone) =>
+        $"Zone '{zone.Name}' is off-screen with your current monitors — " +
+        $"edit layout '{_engine.Config.ActiveLayout}' to fit them";
+
+    /// <summary>
+    /// Monitors were added, removed or rearranged: overlays and blackouts may now sit in the
+    /// wrong place, the editor's canvases are stale, and windows clamped to a zone that no
+    /// monitor shows any more would be stuck invisible — release those.
+    /// </summary>
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        _marshal.BeginInvoke(() =>
+        {
+            // Also fires for resolution/refresh changes (e.g. a game switching modes);
+            // only react when the set of monitor rectangles actually changed.
+            var signature = MonitorSignature();
+            if (signature == _monitorSignature) return;
+            _monitorSignature = signature;
+            CloseZoneOverlays();
+            CloseAllBlackouts();
+            _editor?.Close();
+            int n = _engine.ReleaseOffscreen();
+            Log.Write($"display settings changed; released {n} off-screen window(s)");
+            if (n > 0) Notify($"Display changed: released {n} window(s) whose zone is no longer on a monitor");
+        });
     }
 
     private void Notify(string text)
@@ -456,6 +493,7 @@ public class TrayContext : ApplicationContext
                 var zone = _engine.Config.FindZone(args[1]);
                 if (zone == null)
                     return $"unknown zone '{args[1]}'. zones: {string.Join(", ", _engine.Config.ActiveZones.Select(z => z.Name))}";
+                if (!zone.IsOnAnyMonitor()) return OffscreenMessage(zone);
                 var match = string.Join(' ', args[2..]);
                 var win = WindowFinder.Find(match);
                 if (win == null) return $"no window matching '{match}'";
@@ -491,7 +529,8 @@ public class TrayContext : ApplicationContext
                 var sb = new StringBuilder();
                 sb.AppendLine($"forced zones layout: {_engine.Config.ActiveLayout}" +
                               (_engine.Config.ForcedZonesEnabled ? "" : " (disabled)"));
-                foreach (var z in _engine.Config.ActiveZones) sb.AppendLine($"  zone {z}");
+                foreach (var z in _engine.Config.ActiveZones)
+                    sb.AppendLine($"  zone {z}" + (z.IsOnAnyMonitor() ? "" : "  [off-screen]"));
                 sb.AppendLine($"quick zones layout: {_engine.Config.QuickZonesLayout}" +
                               (_engine.Config.QuickZonesEnabled ? "" : " (disabled)"));
                 sb.AppendLine($"assigned: {_engine.Assignments.Count}");
@@ -660,6 +699,7 @@ public class TrayContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _tray.Visible = false;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         CloseAllBlackouts();
         CloseZoneOverlays();
         _editor?.Close();
