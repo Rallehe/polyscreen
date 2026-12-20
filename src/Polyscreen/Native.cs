@@ -91,6 +91,7 @@ public static class Native
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
     public const int WM_HOTKEY = 0x0312;
+    public const int WM_DPICHANGED = 0x02E0;
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,

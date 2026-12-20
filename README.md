@@ -13,6 +13,17 @@ The focused clamped window goes always-on-top so it covers the taskbar, just lik
 fullscreen app; it drops back the moment focus moves elsewhere. Toggleable in the tray menu
 ("Focused window covers taskbar") or with `ontop on|off`.
 
+## Multiple monitors
+
+Zones are desktop coordinates, so a layout can put zones on any connected monitor. The layout
+editor opens across every monitor at once — each monitor is its own canvas that you split
+independently, and zones are numbered monitor by monitor, left to right (that numbering is
+what `Ctrl+Alt+1..9` uses). Default layouts are generated for all connected monitors.
+
+If your monitor setup changes, zones whose center no longer lands on any monitor are marked
+`[off-screen]` in `list`, can't be assigned to, and windows clamped to them are released
+automatically. Open the layout in the editor to fit it to the new setup.
+
 ## Requirements
 
 - Windows 10/11
